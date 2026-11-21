@@ -8,14 +8,29 @@ run / read_file / grep / edit / write / verify_cmd。
 - write/edit: FS 白名单(root) 约束, 越界拒绝回理由。
 - 全程不解析模型, 由 run_loop 把真实输出原样当 user 消息回喂。
 """
+import hashlib
 import os
 import re
+import shutil
+import sys as _sys
+
+try:
+    from fslock import file_lock
+except ImportError:  # 调用方只把 code-runloop 放进 sys.path 时，回退到仓库根找 fslock
+    _sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "..")))
+    from fslock import file_lock
 import difflib
 import subprocess
 
 DEFAULT_TIMEOUT = 60
 OUT_MAX_LINES = 250      # 截断保尾: 最多保留的行数(前缀 [truncated N lines])
 OUT_MAX_CHARS = 20000    # 字节帽
+# python -c 内联载荷启发式关键词(规格 P0-5): 命中即拒, 堵最廉价的白名单绕过后门
+_INLINE_DANGER_KEYWORDS = (
+    'open(', 'os.remove', 'os.unlink', 'os.rename', 'os.replace', 'os.rmdir',
+    'shutil.rmtree', 'shutil.move', 'shutil.copy', 'subprocess', 'os.system',
+    'socket', 'urllib', 'requests', 'exec(', 'eval(',
+)
 
 
 def resolve_roots(*paths):
@@ -77,15 +92,78 @@ def truncate_tail(text, max_lines=OUT_MAX_LINES, max_chars=OUT_MAX_CHARS):
     return body
 
 
+_EXECUTOR = None
+
+
+def set_executor(ex):
+    """挂一个执行器（Executor 接口）。None = 用本机 subprocess。
+
+    为什么要这层：P5 的隔离实现（WSL2/AppContainer）不改变工具调用签名，
+    上层照旧 run(cmd)，换的是"在哪执行"。
+    """
+    global _EXECUTOR
+    _EXECUTOR = ex
+
+
+def get_executor():
+    return _EXECUTOR
+
+
 def run(cmd, cwd=None, timeout=DEFAULT_TIMEOUT, max_lines=OUT_MAX_LINES,
         max_chars=OUT_MAX_CHARS, env=None):
     """run(cmd, cwd, timeout): 真执行; 分列捕获; 截断保尾; exit_code/超时哨兵124。"""
     if not cmd or not str(cmd).strip():
         return {"status": "error", "reason": "cmd 为空", "exit_code": 1}
-    full_env = dict(os.environ)
+    import sys
+    _root = os.path.dirname(os.path.dirname(os.path.dirname(
+        os.path.dirname(os.path.abspath(__file__)))))
+    if _root not in sys.path:
+        sys.path.insert(0, _root)
+    import approval_policy
+    norm = re.sub(r'\s+', ' ', str(cmd)).strip().lower()
+    norm = norm.replace('-r -f', '-rf').replace('-f -r', '-rf')
+    if re.search(r'python(3)?(\.exe)?["\']?\s+-c', norm) and any(
+            k in norm for k in _INLINE_DANGER_KEYWORDS):
+        return {'status': 'denied', 'denied': True,
+                'reason': 'python 内联代码可绕过路径白名单：请改用 write/edit 工具或写成脚本文件再运行',
+                'exit_code': -1, 'stdout': '', 'stderr': '', 'output': '',
+                'timeout': False, 'truncated': False}
+    dec = approval_policy.check_command(norm, resource_type='command')
+    if dec.get('decision') in ('deny', 'ask'):
+        return {'status': 'denied', 'denied': True,
+                'reason': dec.get('reason') or dec.get('decision'),
+                'exit_code': -1, 'stdout': '', 'stderr': '', 'output': '',
+                'timeout': False, 'truncated': False}
+    _env_whitelist = {'PATH', 'HOME', 'USERPROFILE', 'SYSTEMROOT', 'TEMP', 'TMP',
+                      'LANG', 'LC_ALL', 'PYTHONPATH', 'PYTHONIOENCODING',
+                      'COMSPEC', 'PATHEXT'}
+    _env_secret_marks = ('TOKEN', 'SECRET', 'KEY', 'PASSWORD', 'CREDENTIAL')
+    full_env = {}
+    for k, v in os.environ.items():
+        if k not in _env_whitelist:
+            continue
+        if k.startswith('PROBE_'):
+            continue
+        ku = k.upper()
+        if any(m in ku for m in _env_secret_marks):
+            continue
+        full_env[k] = v
     if env:
         full_env.update(env)
     timeout = int(timeout or DEFAULT_TIMEOUT)
+    if _EXECUTOR is not None:
+        try:
+            r = _EXECUTOR.run(str(cmd), cwd=cwd, timeout=timeout, env=full_env)
+            out = truncate_tail(r.get("stdout") or "", max_lines, max_chars)
+            err = truncate_tail(r.get("stderr") or "", max_lines, max_chars)
+            return {"status": "ok" if r.get("exit_code") == 0 else "error",
+                    "exit_code": r.get("exit_code"), "stdout": out, "stderr": err,
+                    "output": (out + ("\n" + err if err else "")).strip(),
+                    "timeout": r.get("exit_code") == 124, "truncated": False,
+                    "sandbox": r.get("sandbox")}
+        except Exception as exc:  # fail-closed：执行器坏了就报错，不偷偷退回本机
+            return {"status": "error", "reason": "执行器失败：%s" % exc, "exit_code": -1,
+                    "stdout": "", "stderr": "", "output": "", "timeout": False, "truncated": False}
     p = None  # 超时路径不会给 p 赋值；先置空，避免后文 getattr(p,...) 抛 UnboundLocalError
     try:
         p = subprocess.run(str(cmd), shell=True, cwd=cwd, env=full_env,
@@ -348,22 +426,114 @@ def apply_edits(path, edits, roots=None):
             "count": len(applied)}
 
 
-def write(path, content, roots=None, overwrite=True):
+def _repo_root():
+    """仓库根: 本文件位于 <root>/agents/code/code-runloop/tools.py → 上溯 4 层。"""
+    return os.path.dirname(os.path.dirname(os.path.dirname(
+        os.path.dirname(os.path.abspath(__file__)))))
+
+
+def _snapshot_dir(run_id):
+    return os.path.join(_repo_root(), ".codeagent", "snapshots", str(run_id))
+
+
+def _snapshot_path(run_id, ap):
+    """把绝对路径映射到快照目录下的相对仓库根路径。"""
+    rel = os.path.relpath(ap, _repo_root())
+    return os.path.join(_snapshot_dir(run_id), rel)
+
+
+def write(path, content, roots=None, overwrite=True, run_id=None, expect_sha=None):
     overwrite = _as_bool(overwrite, default=True)
-    """write(path, content): 整写(Add/Overwrite)。FS 白名单越界拒绝回理由。"""
+    """write(path, content): 整写(Add/Overwrite)。FS 白名单越界拒绝回理由。
+
+    run_id 非空且目标已存在 → 落盘前把原文件快照到 .codeagent/snapshots/<run_id>/<rel>。
+    写盘走原子写: 临时文件 + fsync + os.replace; 失败删临时文件、原文件不动。
+    """
     try:
         ap = ensure_inside(path, roots) if roots else os.path.abspath(path)
     except ValueError as e:
         return {"status": "error", "reason": str(e)}
     d = os.path.dirname(ap)
+    if os.path.isdir(ap):
+        return {"status": "error", "reason": f"目标是目录，不能写入: {ap}"}
+    exists = os.path.exists(ap)
+    if exists and not overwrite:
+        return {"status": "error", "reason": f"目标已存在且 overwrite=False: {ap}"}
+    if expect_sha:
+        cur = hashlib.sha256(open(ap, "rb").read()).hexdigest() if exists else ""
+        if cur != str(expect_sha):
+            return {"status": "error",
+                    "reason": "文件已被他人修改（sha 不符），请重新读取后再写: %s" % ap,
+                    "current_sha": cur}
+    snapshot = None
+    if exists and run_id:
+        try:
+            snapshot = _snapshot_path(run_id, ap)
+            os.makedirs(os.path.dirname(snapshot), exist_ok=True)
+            shutil.copy2(ap, snapshot)
+        except OSError as e:
+            return {"status": "error",
+                    "reason": f"快照失败: {type(e).__name__}: {e}"}
+    tmp = ap + ".tmp-" + str(os.getpid())
     try:
         os.makedirs(d, exist_ok=True)
-        mode = "w" if overwrite or not os.path.exists(ap) else "x"
-        with open(ap, mode, encoding="utf-8", newline="\n") as f:
-            f.write(content if content else "")
     except OSError as e:
+        return {"status": "error", "reason": f"建目录失败: {type(e).__name__}: {e}"}
+    try:
+        with file_lock(os.path.join(os.path.dirname(ap), ".codeagent-locks",
+                                    hashlib.sha1(ap.encode("utf-8", "replace")).hexdigest() + ".lock")):
+            with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+                f.write(content if content else "")
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, ap)
+    except OSError as e:
+        try:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+        except OSError:
+            pass  # fail-open: 临时文件清理失败不掩盖原始写入错误
         return {"status": "error", "reason": f"写入失败: {type(e).__name__}: {e}"}
-    return {"status": "ok", "path": ap, "size": len(content or ""), "msg": "已写入"}
+    return {"status": "ok", "path": ap, "size": len(content or ""),
+            "snapshot": snapshot, "msg": "已写入"}
+
+
+def restore(run_id, paths=None):
+    """把 run_id 快照目录下的文件覆盖回仓库内原路径。
+
+    paths 给定时只还原这些(相对仓库根或绝对)路径; 否则还原快照目录下全部文件。
+    返回 {'restored': [...], 'missing': [...]}; 快照目录不存在 → 两个空列表, 不抛异常。
+    """
+    root = _repo_root()
+    sdir = _snapshot_dir(run_id)
+    restored, missing = [], []
+    if not run_id or not os.path.isdir(sdir):
+        return {"restored": restored, "missing": missing}
+    wanted = None
+    if paths:
+        wanted = set()
+        for p in paths:
+            ap = p if os.path.isabs(str(p)) else os.path.join(root, str(p))
+            wanted.add(os.path.normcase(os.path.normpath(ap)))
+    for dirpath, _dirs, files in os.walk(sdir):
+        for name in files:
+            src = os.path.join(dirpath, name)
+            rel = os.path.relpath(src, sdir)
+            dst = os.path.join(root, rel)
+            if wanted is not None and os.path.normcase(os.path.normpath(dst)) not in wanted:
+                continue
+            try:
+                os.makedirs(os.path.dirname(dst), exist_ok=True)
+                shutil.copy2(src, dst)
+                restored.append(rel.replace(os.sep, "/"))
+            except OSError:
+                missing.append(rel.replace(os.sep, "/"))
+    if wanted is not None:
+        got = set(os.path.normcase(os.path.normpath(os.path.join(root, r))) for r in restored)
+        for w in wanted:
+            if w not in got:
+                missing.append(os.path.relpath(w, root).replace(os.sep, "/"))
+    return {"restored": restored, "missing": missing}
 
 
 def verify_cmd(cmd, cwd=None, timeout=120):
@@ -379,3 +549,130 @@ def verify_cmd(cmd, cwd=None, timeout=120):
     ok = r["status"] == "ok" and r.get("exit_code") == 0 and not r.get("timeout")
     return {"status": "ok" if ok else "error", "ok": ok, "exit_code": r.get("exit_code"),
             "output": r.get("output", ""), "timeout": r.get("timeout", False)}
+
+
+_SKIP_DIRS = {'.git', '__pycache__', 'node_modules', '_archive', 'releases'}
+
+
+def grep_tree(pattern, directory, glob='*.py', limit=200):
+    """grep_tree(pattern, directory, glob, limit): 目录级搜索, 跳过 .git 等目录, 带上限。"""
+    import fnmatch
+    if not os.path.isdir(directory):
+        return {'status': 'error', 'reason': '目录不存在'}
+    try:
+        rx = re.compile(pattern)
+    except re.error:
+        rx = None
+    matches = []
+    truncated = False
+    scanned = 0
+    for dirpath, dirnames, filenames in os.walk(directory):
+        dirnames[:] = [d for d in dirnames if d not in _SKIP_DIRS]
+        for name in filenames:
+            if not fnmatch.fnmatch(name, glob):
+                continue
+            scanned += 1
+            full = os.path.join(dirpath, name)
+            rel = os.path.relpath(full, directory).replace(os.sep, '/')
+            try:
+                with open(full, encoding='utf-8', errors='replace') as fh:
+                    for ln, line in enumerate(fh, 1):
+                        hit = rx.search(line) if rx is not None else (pattern in line)
+                        if not hit:
+                            continue
+                        if len(matches) >= limit:
+                            truncated = True
+                            break
+                        matches.append({'path': rel, 'line': ln, 'text': line.lstrip()[:200]})
+            except OSError:  # fail-open: 单个文件读不了就跳过，不中断整仓搜索
+                continue
+            if truncated:
+                break
+        if truncated:
+            break
+    return {'matches': matches, 'truncated': truncated, 'scanned': scanned}
+
+
+def find_files(pattern, directory, limit=500):
+    """find_files(pattern, directory, limit): 按文件名 glob 遍历目录, 跳过 .git 等目录。"""
+    import fnmatch
+    if not os.path.isdir(directory):
+        return {'status': 'error', 'reason': '目录不存在'}
+    files = []
+    truncated = False
+    for dirpath, dirnames, filenames in os.walk(directory):
+        dirnames[:] = [d for d in dirnames if d not in _SKIP_DIRS]
+        for name in filenames:
+            if not fnmatch.fnmatch(name, pattern):
+                continue
+            if len(files) >= limit:
+                truncated = True
+                break
+            full = os.path.join(dirpath, name)
+            files.append(os.path.relpath(full, directory).replace(os.sep, '/'))
+        if truncated:
+            break
+    return {'files': files, 'truncated': truncated}
+
+
+def outline(path):
+    """outline(path): ast 解析, 返回顶层符号与类内方法(名字/种类/行范围/doc 首行)。"""
+    import ast
+    if not os.path.isfile(path):
+        return {'status': 'error', 'reason': '文件不存在'}
+    try:
+        with open(path, encoding='utf-8', errors='replace') as fh:
+            src = fh.read()
+    except OSError as e:
+        return {'status': 'error', 'reason': f'读取失败: {type(e).__name__}: {e}'}
+    try:
+        tree = ast.parse(src)
+    except SyntaxError as e:
+        return {'status': 'error', 'reason': f'语法错误: {e}'}
+    symbols = []
+
+    def _doc(node):
+        d = ast.get_docstring(node)
+        return d.strip().splitlines()[0] if d and d.strip() else None
+
+    def _add(node, kind):
+        symbols.append({'name': node.name, 'kind': kind,
+                        'line': node.lineno,
+                        'end_line': getattr(node, 'end_lineno', node.lineno),
+                        'doc': _doc(node)})
+
+    for node in tree.body:
+        if isinstance(node, ast.ClassDef):
+            _add(node, 'class')
+            for sub in node.body:
+                if isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    _add(sub, 'function')
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            _add(node, 'function')
+    return {'symbols': symbols}
+
+
+def _degraded(reason):
+    return {'status': 'degraded', 'degraded': True, 'reason': reason}
+
+
+def explore(query, project=None, timeout=60):
+    """explore(query, project, timeout): 调 codegraph 查代码知识图; 不可用则 degraded 说清原因。"""
+    exe = os.environ.get('CODEGRAPH_BIN') or shutil.which('codegraph')
+    if not exe or not os.path.isfile(exe):
+        return _degraded('未找到 codegraph 可执行文件（npm i -g @colbymchenry/codegraph 或设 CODEGRAPH_BIN）')
+    proj = project or os.getcwd()
+    if not os.path.isdir(os.path.join(proj, '.codegraph')):
+        return _degraded('该仓库未建索引：先运行 codegraph init')
+    try:
+        proc = subprocess.run([exe, 'explore', query], cwd=proj, shell=False,
+                              capture_output=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return _degraded(f'codegraph 超时（>{timeout}s）: {query}')
+    except OSError as e:
+        return _degraded(f'codegraph 启动失败: {type(e).__name__}: {e}')
+    out = (proc.stdout or b'').decode('utf-8', 'replace')
+    err = (proc.stderr or b'').decode('utf-8', 'replace')
+    if proc.returncode != 0:
+        return _degraded(f'codegraph 退出码 {proc.returncode}: {err[:300]}')
+    return {'status': 'ok', 'output': out[:20000], 'query': query}

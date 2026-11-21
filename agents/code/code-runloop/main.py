@@ -201,20 +201,93 @@ if __name__ == "__main__":
     ap.add_argument("--fake-model", default=None, choices=[None, "smoke", "none"],
                     help="smoke=确定性自纠冒烟(不连网); none/省略=读 config 真调模型")
     ap.add_argument("--verbose", action="store_true", help="打印回合轨迹")
+    ap.add_argument("--async", dest="async_run", action="store_true",
+                    help="提交后台作业，立刻返回 job_id（配合 --status 查询）")
+    ap.add_argument("--status", default="", help="查询作业状态：--status <job_id>")
+    ap.add_argument("--budget-tokens", type=int, default=0, help="token 上限，超限中止")
+    ap.add_argument("--no-lease", action="store_true", help="不申请按路径租约（默认申请）")
+    ap.add_argument("--json-only", action="store_true",
+                    help="无头模式：stdout 只留 JSON（横幅转 stderr），退出码 0=ok / 2=被拒 / 3=校验未过")
     ap.add_argument("--edits-json", default=None,
-                    help='code.patch 用：JSON 数组，如 [{"old":"a=1","new":"a=2"}]')
+                    help='code.patch 用：JSON 数组，也接受一个 JSON 文件的路径。'
+                         '如 [{"old":"a=1","new":"a=2"}]')
     args = ap.parse_args()
 
+    def _load_edits(raw):
+        """edits 入参：既收内联 JSON，也收文件路径。
+
+        命令行里带中文长 spec 很容易被 shell 撕碎，落成 .dispatch/*.json 再传路径更稳。
+        先前只认内联字符串，传路径会报 "Expecting value: line 1 column 1"，
+        看着像 JSON 格式错，其实只是没做文件分支（2026-11-20 实测踩到）。
+        """
+        if not raw:
+            return None
+        stripped = raw.strip()
+        if stripped[:1] in ("[", "{"):
+            return json.loads(stripped)
+        if os.path.isfile(stripped):
+            with open(stripped, encoding="utf-8") as f:
+                return json.load(f)
+        return json.loads(stripped)
+
+    if args.status:
+        sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "..")))
+        import jobs as _jobs
+        print(json.dumps(_jobs.status(args.status), ensure_ascii=False, indent=2))
+        sys.exit(0)
+
+    if args.async_run:
+        sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "..")))
+        import jobs as _jobs
+        _argv = [a for a in sys.argv[1:] if a not in ("--async",)]
+        print(json.dumps(_jobs.submit([__file__] + _argv, cwd=os.getcwd()), ensure_ascii=False))
+        sys.exit(0)
+
     agent.load()
-    print(f"══ {agent.name} 原子自测 ══ v{agent.version} status={agent.describe()['status']}")
+    _banner = f"══ {agent.name} 原子自测 ══ v{agent.version} status={agent.describe()['status']}"
+    # --json-only：给无头调用方（WorkBuddy / Hermes / cron）用。stdout 只留 JSON，横幅走 stderr，
+    # 否则调用方拿到的第一行是中文横幅，json.loads 直接失败（实测 2026-11-21）。
+    print(_banner, file=sys.stderr if args.json_only else sys.stdout)
     # 入参按能力对齐: edits 只有 code.patch 收(传了 code.runloop 会因未知入参直接拒)。
-    kw = dict(task=args.task, path=args.path, output_dir=args.output_dir,
-              verify=args.verify, language=args.language,
-              max_iterations=args.max_iterations, fake_model=args.fake_model)
+    # code.patch 也不收 task/language/max_iterations/fake_model —— 硬塞会被原子拒成
+    # "不收参数 'task'"，这条路径永远跑不通（2026-11-20 实测）。按能力分别组装。
     if args.capability == "code.patch":
-        kw["edits"] = json.loads(args.edits_json) if args.edits_json else None
-    r = agent.run(_capability=args.capability, **kw)
+        kw = dict(path=args.path, output_dir=args.output_dir, verify=args.verify)
+        kw["edits"] = _load_edits(args.edits_json)
+    else:
+        kw = dict(task=args.task, path=args.path, output_dir=args.output_dir,
+                  verify=args.verify, language=args.language,
+                  max_iterations=args.max_iterations, fake_model=args.fake_model)
+        if args.budget_tokens:
+            kw["budget_tokens"] = args.budget_tokens
+    _lease_mod = None
+    if args.path and not args.no_lease and args.capability == "code.runloop":
+        import lease as _lease_mod  # noqa: F811
+        _owner = os.environ.get("CODEAGENT_JOB_ID") or ("pid-%d" % os.getpid())
+        _lr = _lease_mod.acquire(args.path, _owner, ttl=max(600, int(args.max_iterations or 12) * 300))
+        if not _lr.get("ok"):
+            _msg = {"ok": False, "failure_class": "lease",
+                    "reason": "该文件正被另一个作业占用：%s" % (_lr.get("holder") or "?")}
+            print(json.dumps(_msg, ensure_ascii=False))
+            sys.exit(2)
+
+    try:
+        r = agent.run(_capability=args.capability, **kw)
+    finally:
+        if _lease_mod is not None:
+            _lease_mod.release(args.path, _owner)
     if r.get("ok") and args.verbose:
         _print_trace(r["data"].get("trace", []))
-    print(json.dumps(r, ensure_ascii=False, indent=2, default=str))
-    sys.exit(0 if r.get("ok") else 1)
+    _code = 0 if r.get("ok") else (2 if str(r.get("failure_class") or "") in ("denied", "scope", "lease") else 3)
+    _jd = os.environ.get("CODEAGENT_JOB_DIR")
+    if _jd:
+        try:
+            _payload = dict(r)
+            _payload["_exit_code"] = _code
+            with open(os.path.join(_jd, "result.json"), "w", encoding="utf-8") as _fh:
+                json.dump(_payload, _fh, ensure_ascii=False, default=str)
+        except OSError as _exc:  # fail-open: 结果落盘失败仍按退出码返回
+            print("结果落盘失败：%s" % _exc, file=sys.stderr)
+
+    print(json.dumps(r, ensure_ascii=False, indent=2 if not args.json_only else None, default=str))
+    sys.exit(_code)

@@ -1,4 +1,12 @@
 #!/usr/bin/env python3
+"""prompts.py — code-runloop 系统提示(工具协议 + 写码纪律 + 分片构造法 + 代码宪法)。
+
+模型每轮被要求只输出两种形态之一:
+  A) 要调工具: 只输出一个或多个 <tool_call> 块(每块内一个 JSON: name+args), 不含任何其它文字。
+  B) 认为完成: 只输出简短纯文本总结(无 <tool_call>), harness 将跑 DoD verify_cmd 硬校验。
+
+代码宪法来自仓库根 docs/代码宪法.md（单一真相源，代码里不另抄一份）。
+"""
 import os
 import sys
 
@@ -7,16 +15,11 @@ if _ROOT not in sys.path:
     sys.path.insert(0, _ROOT)
 try:
     from code_constitution import inject_or_mark as _inject_constitution
-except Exception as _e:                                     # noqa: BLE001
+except Exception as _e:                                     # noqa: BLE001  # 加载器不可用也要留痕
     def _inject_constitution(prompt):
         return "%s\n\n[代码宪法未加载: 加载器 import 失败 %s]" % (prompt, _e)
 
-"""prompts.py — code-runloop 系统提示(工具协议 + 写码纪律 + 分片构造法)。
 
-模型每轮被要求只输出两种形态之一:
-  A) 要调工具: 只输出一个或多个 <tool_call> 块(每块内一个 JSON: name+args), 不含任何其它文字。
-  B) 认为完成: 只输出简短纯文本总结(无 <tool_call>), harness 将跑 DoD verify_cmd 硬校验。
-"""
 # 工具说明(给模型看的 JSON schema 式)
 TOOL_SCHEMAS = """
 可用工具(每次调用=一个 <tool_call> 块, 块内 JSON 含 name 与 args):
@@ -25,6 +28,10 @@ TOOL_SCHEMAS = """
    → 返回 exit_code / stdout / stderr; 超时哨兵 124; 超长输出截断保尾。
 2. read_file — 读文件行范围。 args: {"path": str, "a": int, "b": int} (1-indexed)
 3. grep   — 正则定位符号/调用点。 args: {"pattern": str, "path": str}
+   grep_tree — 目录级正则搜索(整个仓库/子目录) args {"pattern": str, "directory": str}
+   explore — 代码知识图查询(符号/调用关系/影响面) args {"query": str, "project": str}
+   find_files — 按文件名通配查找 args {"pattern": str, "directory": str}
+   outline — 只列文件里的类/函数与行号，不读正文 args {"path": str}
 4. write  — 整写/覆盖一个文件(新文件推荐)。 args: {"path": str, "content": str}
    仅允许写在 white_root 下, 越界会被拒绝并回理由。
 5. edit   — 对既有文件做 search-replace 字面量替换(唯一匹配才落盘)。
@@ -41,6 +48,10 @@ DISCIPLINE = """
 - 别去绿捷径: "测试以后加/先这样下次清理/能编译就对" 都禁止。
 - 失败编辑不回滚成功块: edit 失败只重发失败片(缩小锚点), 别把已成功的改动重写。
 - 越界(white_root 外)写入会被拒 —— 先在目标目录内工作。
+- 同一处错改多处: 一条报错若是"同类问题在 N 处", 必须同一轮把所有处都改完, 不要一处一轮。
+  实测教训(2026-10-29): 同一文件的 4 处 ScopedDB(conn) 少参数, 模型每轮只补一处,
+  5 轮用完还有 2 处未改, 任务判未完成。查完一处错立刻 grep 全文找同类,
+  能一轮发多个 edit 就一轮发完。
 """.strip()
 
 SHARD_RULE = """
@@ -72,10 +83,11 @@ harness 收到形态 B 会自动跑 verify_cmd 做 DoD 硬校验; 若校验失�
 
 
 def build_system_prompt():
-    """写码 Agent 系统提示：工具协议 + 分片纪律 + 写码纪律 + **代码宪法**（末尾注入）。"""
+    """写码 Agent 的系统提示：工具协议 + 分片纪律 + 写码纪律 + **代码宪法**（末尾注入，每轮都在）。"""
     return _inject_constitution(SYS_FMT.format(schemas=TOOL_SCHEMAS, shard=SHARD_RULE, discipline=DISCIPLINE))
 
 
+# 宪法例外: 既有签名，改它要动所有调用点与工具协议（P1-4 契约优先 > 本次参数收敛收益）
 def build_task_message(task, target_path=None, white_root=None, verify_cmd=None,
                        language="python", extra_hint=""):
     """构造首条 user 任务消息, 给出权威路径与 DoD 契约。"""
@@ -93,7 +105,9 @@ def build_task_message(task, target_path=None, white_root=None, verify_cmd=None,
         lines.append("提示: " + extra_hint.strip())
     lines += [
         "",
-        "工作流建议: read_file/grep 看清现状 → write/edit 分片写 → run 真实编译/导入 → 修到 verify 绿。",
+        "工作流建议: outline/find_files 先定位文件 → grep_tree 找调用点 → read_file 看精确片段 → write/edit 分片写 → run 真实编译/导入。",
+        "改代码前先读你要改的那几行（read_file），只改必要的行，不要凭印象重写整个文件。",
+        "目标是行为正确：不要为过测试而硬编码返回值、删断言或改测试文件；测试由调用方定义。",
     ]
     return "\n".join(lines)
 

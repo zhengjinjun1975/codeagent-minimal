@@ -445,6 +445,7 @@ class AgentRuntime:
             "conflicts": self.conflicts,
             "local_only": self.local_only,
             "capabilities": caps,
+            "capability_count": len(caps),
             # harness 能力段：一眼看出中间件是否真的挂上了（缺哪个一目了然）
             "harness": {k: (k in caps) for k in (
                 "guard.exit_intercept", "guard.selfcheck", "guard.loop_guard",

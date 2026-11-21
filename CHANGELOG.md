@@ -4,6 +4,36 @@
 
 格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.0.0/)。
 
+## [0.8.6] - 2026-11-21
+
+本版把写码 harness 的一整层能力补齐（失败反馈、写盘安全、审计留痕、守卫与验证），
+全部按「逐条搬功能性实现、保留本仓原有形态」处理：本仓仍是单体引擎 + `code-runloop` 原子，没有拆成多模块。
+
+### 新增
+- **跑分与验证**：`verifier.py`（独立复审 diff，fail-closed）、`mutation.py`（变异抽样，等长变异会清 `__pycache__`）、`passk.py`（pass^k 口径）、`failclass.py`（9 类失败分类 + 按类给动作建议）。
+- **写盘安全**：`fslock.py` 跨进程文件锁；`tools.write/edit` 支持 `expect_sha` 冲突检测（别人刚改过就拒写），快照与回滚。
+- **审计与作业**：`run_journal.py`（`seq` 唯一、并发加锁、凭据脱敏）、`lease.py`（按路径租约）、`jobs.py`（`--async` / `--status`）、`--budget-tokens`（超限中止，`failure_class=budget`）。
+- **守卫**：`shortcut_guard.py`（删测试 / 少断言 / 加 skip / `assert True` 一律判「改考卷」）；工具观测投毒告警接进回喂。
+- **精度层（run_loop 内）**：观察遮蔽、历史折叠、失败教训台账、重复改动熔断、先红后绿（`require_transition`）、**不收敛早停**（同一 DoD 失败项集合连续 3 次未变即停，`failure_class=no_convergence`）。
+- **失败要点抽取** `render_digest.py`：此前 `run_loop` 引用了这个模块但仓库里没有，`import` 落到 `None`，失败摘要一直是空的（静默降级）——现补上实现。
+- **工具**：`tools/export_tool_schema.py`（导出 169 个能力的 JSON Schema）、`tools/ownership_check.py`（改动归属核对）、`tools/harness_eval.py`（跑全部探针记分）、`capabilities/review/checklists.py`（缺陷/边界/安全三类清单）、`machine_profile.py`、`parallel.py`（git worktree 并行，文件交集直接拒）。
+- **探针**：`tests/probes/` 下 33 个探针（本仓只放能跑的；母体独有的单写者口径等未搬）。
+
+### 修复
+- `agent_runtime.describe()` 补 `capability_count`，此前外部读到的能力数恒为 null。
+- `mcp_guard` 自检从 `assert` 改显式 `raise`：`python -O` 下断言会被跳过，安全检查的自检不能靠 `-O` 开关决定跑不跑。
+- `mutation._run` 去掉 `shell=True`（命令用 `shlex` 切成 argv），与本仓「零命令注入面」的门一致。
+
+### 验证
+- `pytest -q`：349 passed（与升级前同数，无新增失败）。
+- `tests/probes/`：33 个探针全绿（含 `probe_no_convergence` 10/10、`probe_runloop_red_green` 4/4、`probe_write_safety` 6/6、`probe_run_journal` 5/5、`probe_async_jobs` 4/4）。
+- 说明：探针默认不进 CI（单次约 2 分钟），需要时 `for f in tests/probes/probe_*.py; do python "$f"; done` 手动跑。
+
+### 未同步（有意保留差异）
+- 母体把引擎拆成 `engine_*.py` 十来个模块、`agent_runtime`/`codeagent` 重写：属产品形态差异，本仓维持单体引擎。
+- 母体专有件不进本仓：本机模型门控、内部配置中心、跑分夹具（`bench/`）、内部文档、领域原子库。
+- 母体独有的「单写者」口径（`code-implement` 降级为薄壳）不适用：本仓 `code-implement` 就是真引擎。
+
 ## [0.8.5] - 2026-11-11
 
 本轮把「原子能力图谱」从一个脚本变成 CI 硬门，并清掉一批「看不懂就报成功」的静默路径；不改审查规则的行为。
