@@ -141,9 +141,17 @@ def compare(base, cur, soft_tol=0.2, floors=None):
     """
     base, cur = base or {}, cur or {}
     reasons = []
+
+    def _norm(k, v):
+        """努力档里值为 None 的维度 = 未设限，不构成口径差异（新增维度但没设限不算变了）。
+        真设了不同值照样报不可比——判据对准现实，不是放宽。"""
+        if k == "effort" and isinstance(v, dict):
+            return {kk: vv for kk, vv in v.items() if vv is not None}
+        return v
+
     for k, label in (("prompt_hash", "提示措辞"), ("harness", "编排链"), ("effort", "努力档"),
                      ("model", "模型")):
-        b, c = base.get(k), cur.get(k)
+        b, c = _norm(k, base.get(k)), _norm(k, cur.get(k))
         if b != c:
             reasons.append("%s不同（%s → %s）" % (label, b, c))
     comparable = not reasons

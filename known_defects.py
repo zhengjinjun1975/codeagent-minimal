@@ -86,11 +86,10 @@ def match_defects(content: str, line_index=None):
         m = pat.search(content)
         if not m:
             continue
-        line = 0
-        for ln, text in enumerate(line_index, 1):
-            if m.start() < len(text):
-                line = ln
-                break
+        # 行号 = 匹配起点之前的换行数 + 1。
+        # 旧写法 `if m.start() < len(text)` 拿绝对字符偏移跟单行长度比，
+        # 只有匹配落在第一行时才碰巧对，实测 58 条已知坑告警全部 line=0。
+        line = content[:m.start()].count("\n") + 1
         issues.append({"severity": _SEV.get(kd["tier"], "minor"),
                        "title": f"[已知坑·{kd['id']}] {kd['title']}",
                        "line": line,

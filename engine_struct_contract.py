@@ -19,7 +19,8 @@ def parse_contract(text):
             break
     if start is None:
         return {'functions': [], 'constants': {}, 'has_contract': False,
-                'min_lines': None, 'max_lines': None, 'require_main': False}
+                'min_lines': None, 'max_lines': None, 'require_main': False,
+                'probe': None}
 
     # 块结束条件只认“未知标记”。行数、自检、结构契约是同一份规格里的兄弟段落，
     # 若把它们也当结束符，【行数】永远进不了块，行数区间就永远解析不出来
@@ -100,7 +101,8 @@ def parse_contract(text):
                 pass
 
         # 行为探针路径：母体靠第四道门真跑它，副本也要能解析出来才对得上
-        m = probe_re.match(ln)
+        # strip 后再匹配：规格里探针行带缩进时，不 strip 会解析不出（实测踩过）
+        m = probe_re.match(ln.strip())
         if m:
             probe = m.group(1)
 

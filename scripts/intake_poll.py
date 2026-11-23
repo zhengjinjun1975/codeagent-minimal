@@ -123,8 +123,12 @@ def _brief(r, limit=420):
     if not isinstance(r, dict):
         return str(r)[:limit]
     d = r.get("data") if isinstance(r.get("data"), dict) else {}
+    # 先取诚实字段（有没有真写出来、写失败没、自评分、自报问题），再补其它
+    PRIORITY = ("written", "write_error", "score", "issues", "files", "summary",
+                "total", "dead_count", "ratio", "count", "alerts")
+    keys = [k for k in PRIORITY if k in d] + [k for k in d if k not in PRIORITY][:4]
     keep = {}
-    for k in list(d)[:8]:
+    for k in keys[:10]:
         v = d[k]
         keep[k] = v if isinstance(v, (int, float, bool, type(None))) else str(v)[:200]
     return json.dumps({"ok": r.get("ok"), "error": r.get("error"), "data": keep},
@@ -214,6 +218,7 @@ def main():
     ap.add_argument("--max", type=int, default=1)
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--fake-model", default=None, choices=[None, "smoke", "none"])
+    ap.add_argument("--blocked-report", action="store_true", help="只读：列出阻塞/待人工的单与尝试次数")
     a = ap.parse_args()
 
     if not os.path.isfile(a.queue):
@@ -225,6 +230,19 @@ def main():
 
     text = io.open(a.queue, encoding="utf-8").read()
     tasks = split_tasks(text)
+    if a.blocked_report:
+        # 阻塞台账：队列里积了一批「阻塞（见 Result）」，没有视图就只能一条条翻。
+        rows = []
+        for t, b in tasks:
+            st = status_of(b)
+            if st.startswith("阻塞") or st.startswith("待人工"):
+                m = re.search(r"- 失败信息：(.+)", b)
+                rows.append((t, st, b.count("### Result"), (m.group(1) if m else "")[:80]))
+        print("阻塞/待人工 %d 单（按尝试次数降序）" % len(rows))
+        for t, st, n, err in sorted(rows, key=lambda r: (-r[2], r[0])):
+            tag = "待人工" if st.startswith("待人工") else "阻塞"
+            print("  %-44s %-4s %d 次  %s" % (t, tag, n, err))
+        return 0
     todo = [(t, b) for t, b in tasks if status_of(b).startswith("待办")]
     print("队列 %d 块，其中待办 %d 块" % (len(tasks), len(todo)))
     if not todo:
@@ -254,6 +272,12 @@ def main():
                 res = run_runloop(task, field_of(blk, "目标文件"),
                                   field_of(blk, "DoD 校验命令"), a.fake_model)
             st = "已完成 %s" % stamp() if res.get("ok") else "阻塞 %s（见 Result）" % stamp()
+            if not res.get("ok"):
+                # 连续阻塞升级：同一单第二次失败就不再重复记「阻塞」，
+                # 直接标待人工并把 trace 指出来，免得队列里一堆「阻塞（见 Result）」没人翻。
+                attempts = blk.count("### Result") + 1
+                if attempts >= 2:
+                    st = "待人工 %s（连续 %d 次阻塞，见 Result）" % (stamp(), attempts)
             done = re.sub(r"(?m)^Status:.*$", "Status: %s" % st, claimed, count=1) + result_block(res, chain)
             text = text.replace(claimed, done, 1)
             io.open(a.queue, "w", encoding="utf-8", newline="\n").write(text)

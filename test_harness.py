@@ -92,17 +92,16 @@ def smoke(path):
     return {"ok": True, "functions": funcs, "details": f"模块导入成功，发现 {len(funcs)} 个顶层函数"}
 
 
-def run_unit(target_dir, timeout=120):
-    """单元测试：自动发现 test 文件并运行。
-    有 pytest 则调用（subprocess），否则标准库逐个跑 test_ 函数。
+_HARNESS_MAX_TEST_TARGETS = 5
+_NO_TEST_TARGET_REASON = "未找到相关测试目标，跳过（避免全量超预算）"
 
-    timeout 是**预算**，超时是一种结果而不是异常：以前 TimeoutExpired 直接往上冒，
-    最后被包成 `degraded: TimeoutExpired: Command '[...'`，用户看到的只是半条命令行。
-    现在如实说「这次没在预算内跑完」，并把预算与规模一起交出去 —— 让人知道该调大预算
-    还是该缩小范围。
-    """
+
+def _discover_tests(target_dir):
+    """发现 target_dir 下测试文件（排除工具自身/递归源，避免 harness 跑自己）。"""
     tests = []
-    for root, _, files in os.walk(target_dir):
+    _SKIP_DIRS = {"__pycache__", ".git", ".venv", "venv", "env", "node_modules", "Lib", "DLLs", "site-packages", ".taskstate", "_impl_output", ".mypy_cache"}
+    for root, dirs, files in os.walk(target_dir, onerror=lambda e: None):
+        dirs[:] = [d for d in dirs if d not in _SKIP_DIRS]
         for f in files:
             if (f.startswith("test_") and f.endswith(".py")) or f.endswith("_test.py"):
                 p = os.path.join(root, f)
@@ -111,6 +110,63 @@ def run_unit(target_dir, timeout=120):
                 if "import test_harness" in content or "import review" in content or "codeagent" in f.lower():
                     continue
                 tests.append(p)
+    return tests
+
+
+def _pick_related(candidates, stem, max_targets):
+    """按被验对象 stem 挑相关测试：先精确 test_<stem>.py / <stem>_test.py，再名字含 stem。"""
+    exact = [t for t in candidates
+             if os.path.basename(t) in ("test_%s.py" % stem, "%s_test.py" % stem)]
+    fuzzy = [t for t in candidates
+             if len(stem) >= 4 and stem in os.path.basename(t) and t not in exact]
+    ordered, seen = [], set()
+    for t in exact + fuzzy:
+        if t not in seen:
+            seen.add(t)
+            ordered.append(t)
+    return ordered[:max_targets], len(ordered), ("exact" if exact else ("fuzzy" if fuzzy else ""))
+
+
+def run_unit(target_dir, target=None, test_targets=None, timeout=120,
+             max_targets=_HARNESS_MAX_TEST_TARGETS):
+    """单元测试：**只跑与被验对象相关的测试**，不跑全量。
+    有 pytest 则调用（subprocess），否则标准库逐个跑 test_ 函数。
+
+    选目标口径（与 agents/test/code-test/project_verify._select_test_targets 同语义）：
+      ① test_targets 显式给出 → 只跑这些（限定在 target_dir 内）
+      ② target 给出 → 按 stem 推断（精确 → 名字含 stem），取前 max_targets 个
+      ③ 推断不到：候选规模本身可控（≤ max_targets）时跑该目录自带测试；否则跳过
+         （unit 记 skipped/ran=False，不算红——预算内跑全量必然超时，
+          2026-10-14 实测仓库根全量 47 文件要 699s，曾把冒烟记成假红）
+      ④ 两者都不给（旧调用姿势）→ 保持"跑 target_dir 下全部测试"的原行为
+
+    timeout 是**预算**，超时是一种结果而不是异常：如实说「这次没在预算内跑完」，
+    并把预算与规模一起交出去 —— 让人知道该调大预算还是该缩小范围。
+    """
+    tests = _discover_tests(target_dir)
+    selection = "all"
+    if test_targets:
+        base = os.path.abspath(target_dir) + os.sep
+        picked = []
+        for t in test_targets:
+            ap = os.path.abspath(t if os.path.isabs(str(t)) else os.path.join(target_dir, str(t)))
+            if ap.startswith(base) and os.path.isfile(ap):
+                picked.append(ap)
+        if not picked:
+            return {"ok": True, "ran": False, "test_count": 0, "skipped": True,
+                    "details": "显式 test_targets 为空或全部不在 target_dir 内，跳过"}
+        tests, selection = picked[:max_targets], "explicit"
+    elif target:
+        stem = os.path.splitext(os.path.basename(target))[0]
+        picked, matched, how = _pick_related(tests, stem, max_targets)
+        if picked:
+            tests, selection = picked, "inferred-" + how
+        elif tests and len(tests) <= max_targets:
+            selection = "dir-self"
+        else:
+            return {"ok": True, "ran": False, "test_count": 0, "skipped": True,
+                    "details": _NO_TEST_TARGET_REASON, "candidates": len(tests),
+                    "target": os.path.basename(target)}
     if not tests:
         return {"ok": True, "test_count": 0, "skipped": True, "details": "未发现测试文件"}
     # 优先 pytest

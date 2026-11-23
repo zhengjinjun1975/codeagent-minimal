@@ -538,6 +538,10 @@ def _semantic_fn(fn) -> list:
     # 1. 除零风险：除法/取模分母为变量或表达式（可能为0，且无显式 guard）
     for n in body:
         if isinstance(n, ast.BinOp) and isinstance(n.op, (ast.Div, ast.FloorDiv, ast.Mod)):
+            # `"x=%s" % v` 与 f-string 也是 BinOp(Mod)，那是字符串格式化不是取模；
+            # 不排除的话任何 print/raise 里的 % 都被报成「除零风险」（实测三木 435 条里 346 条如此）。
+            if isinstance(n.op, ast.Mod) and isinstance(n.left, (ast.Constant, ast.JoinedStr)):
+                continue
             d = n.right
             if isinstance(d, ast.Name):
                 issues.append({"severity": "major",

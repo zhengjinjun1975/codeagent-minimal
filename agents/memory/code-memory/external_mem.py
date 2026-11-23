@@ -92,16 +92,30 @@ def available():
     return os.path.isdir(MEMORY_DIR)
 
 
-def save(text, severity=None, conf=None, timeout=60):
+def _with_source(line, source, max_bytes=MAX_BYTES):
+    """条目尾部补〔src:...〕，方便追问"这条从哪来"。
+
+    先给来源留位再截正文：直接拼完再 _clip 会把正文尾巴切掉（实测 280 字节满条时）。
+    """
+    if not source:
+        return line
+    mark = " 〔src:%s〕" % str(source).strip()[:40]
+    room = max(40, max_bytes - len(mark.encode("utf-8")))
+    return _clip(line, room) + mark
+
+
+def save(text, severity=None, conf=None, timeout=60, source=None):
     """主写外部记忆库(memo note)。条目 = [code][conf:X.X] + 内容，≤280 字节。
 
+    source: 来源标记（任务名/会话号/文件），写进〔src:...〕。
     返回 (True, note_id形如 #N 或 "?") 成功 / (False, msg) 记忆库不可达。
     """
     if not (text or "").strip():
         return False, "empty text"
     if not OPTMEM_DIR:
         return False, "降级跳过(未配置 CODEMEM_DIR)"
-    line = _clip(_conf_label(severity, conf) + " " + text)
+    base = _clip(_conf_label(severity, conf) + " " + text)
+    line = _with_source(base, source)
     ok, out = _run([MEMO, "note", line], timeout=timeout)
     if not ok:
         return False, out
