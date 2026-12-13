@@ -654,6 +654,16 @@ class AgentRuntime:
         chain = selection.get("chain") or []
         if not chain:
             return None, selection, ("选链未产出步骤", "自动选链未产出任何步骤")
+        # 编辑型任务分流：只改已有的任务把链里的写类步骤改走 runloop（母体同款）。
+        # fail-open: 分流模块不可用时不改链，按原链继续执行。
+        try:
+            from edit_routing import apply_edit_only_routing as _edit_route
+            routed = _edit_route(chain, task)
+            if routed is not chain:
+                chain = routed
+                selection = dict(selection, edit_only_rerouted=True)
+        except Exception as e:  # fail-open: 分流坏了就走原链
+            selection = dict(selection, edit_only_reroute_error=str(e))
         return chain, selection, None
 
     def _run_multi_files(self, cap, paths, tmp):

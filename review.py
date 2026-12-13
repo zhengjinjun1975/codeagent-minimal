@@ -1068,6 +1068,17 @@ def light_review(target: str, base: str = "HEAD", max_complexity: int = 10) -> d
     命名/安全/网络，并把 critical/major 汇总为"安全基线"。适合 CI 增量门禁。
     """
     files = git_diff_py_files(target, base)
+    # 审查范围决策：筛掉密钥/二进制/超大/被排除文件（母体同款口径）。
+    # fail-open: 选择器不可用时全审并留痕，不阻断轻审。
+    try:
+        import select_targets as _st
+        _rows = _st.select(files)
+        files = [r["path"] for r in _rows if r.get("decision") == "included"]
+        _skipped = len(_rows) - len(files)
+        if _skipped:
+            print("[light_review] 审查范围筛掉 %d 个文件" % _skipped)
+    except Exception as e:  # fail-open: 选择器坏了就退回全审
+        print("[light_review] select_targets 不可用，回退全审: %s" % e)
     results = []
     for p in files:
         try:
