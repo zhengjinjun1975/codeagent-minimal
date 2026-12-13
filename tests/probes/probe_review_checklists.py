@@ -11,7 +11,6 @@
   R4 naive 对照也要求 JSON（否则对比不公平）
   R5 非 JSON 输出被识别为 parse_error 而不是当成 0 命中
 """
-import json
 import os
 import sys
 

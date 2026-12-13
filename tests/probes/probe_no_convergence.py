@@ -103,10 +103,8 @@ def _fake(seq, counter):
     return fn
 
 
-def main(stages=None):
-    if stages:
-        WANT.update({s.strip().upper() for s in str(stages).split(",") if s.strip()})
-    # N1：同一失败集连续出现（每轮都是收尾候选 → 内部 DoD 反复失败）
+def _n1():
+    """同一失败集连续出现 → 早停，且停在轮数上限之前。"""
     d, f, dod = _mk("same")
     res = RL.run_loop("把规则冲突判定修对", target_path=f, output_dir=d,
                       verify=_verify_cmd(dod), llm_generate=_fake([_text_done()], {"i": 0}),
@@ -119,58 +117,78 @@ def main(stages=None):
           int(res.get("turns_used") or 99) <= 3,
           {"turns": res.get("turns_used"), "vf": res.get("verify_failures")}, stage="N1")
 
-    # N2：失败集每轮不同 → 必须跑满，不能误判成不收敛
-    d2, f2, dod2 = _mk("vary")
-    res2 = RL.run_loop("把规则冲突判定修对", target_path=f2, output_dir=d2,
-                       verify=_verify_cmd(dod2), llm_generate=_fake([_text_done()], {"i": 0}),
-                       max_iterations=6, max_verify_failures=10)
-    check("N2 失败集在变不早停",
-          res2.get("failure_class") != "no_convergence" and int(res2.get("turns_used") or 0) >= 6,
-          {"fc": res2.get("failure_class"), "turns": res2.get("turns_used")}, stage="N2")
 
-    # N3：失败集相同但中途变绿 → 正常收敛，不许误杀
-    d3, f3, dod3 = _mk("heal")
-    res3 = RL.run_loop("把规则冲突判定修对", target_path=f3, output_dir=d3,
-                       verify=_verify_cmd(dod3), llm_generate=_fake([_text_done(), _text_done("又改了一版")],
-                                                                    {"i": 0}),
-                       max_iterations=6, max_verify_failures=10, require_write=False)
-    check("N3 中途变绿判成功", bool(res3.get("ok")),
-          {"ok": res3.get("ok"), "fc": res3.get("failure_class"), "reason": (res3.get("reason") or "")[:120]},
+def _n2():
+    """失败集每轮不同 → 跑满，不能误判成不收敛。"""
+    d, f, dod = _mk("vary")
+    res = RL.run_loop("把规则冲突判定修对", target_path=f, output_dir=d,
+                      verify=_verify_cmd(dod), llm_generate=_fake([_text_done()], {"i": 0}),
+                      max_iterations=6, max_verify_failures=10)
+    check("N2 失败集在变不早停",
+          res.get("failure_class") != "no_convergence" and int(res.get("turns_used") or 0) >= 6,
+          {"fc": res.get("failure_class"), "turns": res.get("turns_used")}, stage="N2")
+
+
+def _n3():
+    """失败集相同但中途变绿 → 正常收敛，不许误杀。"""
+    d, f, dod = _mk("heal")
+    res = RL.run_loop("把规则冲突判定修对", target_path=f, output_dir=d,
+                      verify=_verify_cmd(dod), llm_generate=_fake(
+                          [_text_done(), _text_done("又改了一版")], {"i": 0}),
+                      max_iterations=6, max_verify_failures=10, require_write=False)
+    check("N3 中途变绿判成功", bool(res.get("ok")),
+          {"ok": res.get("ok"), "fc": res.get("failure_class"), "reason": (res.get("reason") or "")[:120]},
           stage="N3")
 
-    # N4：同一失败集只出现 2 次 → 不许早停（阈值必须正好 3）
-    d4, f4, dod4 = _mk("twice")
-    res4 = RL.run_loop("把规则冲突判定修对", target_path=f4, output_dir=d4,
-                       verify=_verify_cmd(dod4), llm_generate=_fake([_text_done()], {"i": 0}),
-                       max_iterations=6, max_verify_failures=10, require_write=False)
-    check("N4 连击 2 次不早停", res4.get("failure_class") != "no_convergence" and bool(res4.get("ok")),
-          {"ok": res4.get("ok"), "fc": res4.get("failure_class")}, stage="N4")
 
-    # N5：模型自己用 verify_cmd 工具反复跑 DoD（r1 的真实形态：verify_failures=0 仍烧到上限）
-    d5, f5, dod5 = _mk("same")
-    call = _tool_call({"name": "verify_cmd", "args": {"cmd": _verify_cmd(dod5)}})
-    res5 = RL.run_loop("把规则冲突判定修对", target_path=f5, output_dir=d5,
-                       verify=_verify_cmd(dod5), llm_generate=_fake([call], {"i": 0}),
-                       max_iterations=12, max_verify_failures=10, require_write=False)
+def _n4():
+    """同一失败集只出现 2 次 → 不早停（阈值必须正好 3）。"""
+    d, f, dod = _mk("twice")
+    res = RL.run_loop("把规则冲突判定修对", target_path=f, output_dir=d,
+                      verify=_verify_cmd(dod), llm_generate=_fake([_text_done()], {"i": 0}),
+                      max_iterations=6, max_verify_failures=10, require_write=False)
+    check("N4 连击 2 次不早停", res.get("failure_class") != "no_convergence" and bool(res.get("ok")),
+          {"ok": res.get("ok"), "fc": res.get("failure_class")}, stage="N4")
+
+
+def _n5():
+    """模型自己用 verify_cmd 反复跑 DoD 重复同一失败集 → 同样早停（r1 真实形态）。"""
+    d, f, dod = _mk("same")
+    call = _tool_call({"name": "verify_cmd", "args": {"cmd": _verify_cmd(dod)}})
+    res = RL.run_loop("把规则冲突判定修对", target_path=f, output_dir=d,
+                      verify=_verify_cmd(dod), llm_generate=_fake([call], {"i": 0}),
+                      max_iterations=12, max_verify_failures=10, require_write=False)
     check("N5 工具观测重复失败集也早停",
-          res5.get("failure_class") == "no_convergence" and int(res5.get("turns_used") or 99) <= 4,
-          {"fc": res5.get("failure_class"), "turns": res5.get("turns_used"),
-           "reason": (res5.get("reason") or "")[:120]}, stage="N5")
+          res.get("failure_class") == "no_convergence" and int(res.get("turns_used") or 99) <= 4,
+          {"fc": res.get("failure_class"), "turns": res.get("turns_used"),
+           "reason": (res.get("reason") or "")[:120]}, stage="N5")
 
-    # S1：指纹函数本身的口径（无失败项必须是 None，不是空串）
+
+def _s1():
+    """指纹函数口径：无失败项必须是 None，失败项集合与行序无关。"""
     fn = getattr(RL, "_dod_fail_sig", None)
     if fn is None:
         check("S1 失败集指纹函数存在", False, "run_loop._dod_fail_sig 缺失", stage="S1")
-    else:
-        a = fn("[FAIL] B3 冲突没报\n[FAIL] B4 误报\n全部完成")
-        b = fn("[FAIL] B4 误报\n[FAIL] B3 冲突没报")
-        c = fn("[ OK ] 全部通过\nSELFCHECK PASS")
-        dd = fn("[FAIL] B3 冲突没报\nSELFCHECK FAIL: 6-含冲突")
-        check("S1 失败集指纹函数存在", bool(a), a, stage="S1")
-        check("S1b 失败项集合与行序无关", a == b and bool(a), {"a": a, "b": b}, stage="S1")
-        check("S1c 全绿时返回 None", c is None, c, stage="S1")
-        check("S1d SELFCHECK FAIL 计入集合", bool(dd) and "SELFCHECK FAIL" in dd, dd, stage="S1")
+        return
+    a = fn("[FAIL] B3 冲突没报\n[FAIL] B4 误报\n全部完成")
+    b = fn("[FAIL] B4 误报\n[FAIL] B3 冲突没报")
+    c = fn("[ OK ] 全部通过\nSELFCHECK PASS")
+    dd = fn("[FAIL] B3 冲突没报\nSELFCHECK FAIL: 6-含冲突")
+    check("S1 失败集指纹函数存在", bool(a), a, stage="S1")
+    check("S1b 失败项集合与行序无关", a == b and bool(a), {"a": a, "b": b}, stage="S1")
+    check("S1c 全绿时返回 None", c is None, c, stage="S1")
+    check("S1d SELFCHECK FAIL 计入集合", bool(dd) and "SELFCHECK FAIL" in dd, dd, stage="S1")
 
+
+def main(stages=None):
+    if stages:
+        WANT.update({s.strip().upper() for s in str(stages).split(",") if s.strip()})
+    _n1()
+    _n2()
+    _n3()
+    _n4()
+    _n5()
+    _s1()
     total = len(DONE)
     print("\n%s %d/%d" % ("OK" if not FAILS else "FAILED", total - len(FAILS), total))
     return 1 if FAILS else 0

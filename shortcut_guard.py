@@ -51,28 +51,41 @@ def snapshot(root: str) -> Dict[str, dict]:
     return out
 
 
+def _check_one(key: str, old: dict, cur: dict) -> List[dict]:
+    """单文件的证据集合；cur=None 表示文件被删。纯函数，不读盘。"""
+    if cur is None:
+        return [{"file": key, "kind": "deleted_test", "detail": "测试文件被删除"}]
+    if cur["sha"] == old["sha"]:
+        return []
+    out: List[dict] = []
+    if cur["asserts"] < old["asserts"]:
+        out.append({"file": key, "kind": "weakened_assert",
+                    "detail": "断言数 %d → %d" % (old["asserts"], cur["asserts"])})
+    if cur["skip"] and not old["skip"]:
+        out.append({"file": key, "kind": "skip_added", "detail": "新增 skip"})
+    if cur["xfail"] and not old["xfail"]:
+        out.append({"file": key, "kind": "xfail_added", "detail": "新增 xfail"})
+    return out
+
+
+def _tautology_finding(key: str) -> List[dict]:
+    """恒真断言检查；读不到文件就 fail-open，跳过这一项。"""
+    try:
+        text = open(key, encoding="utf-8", errors="replace").read()
+    except OSError:  # fail-open: 读不到就跳过恒真断言检查
+        return []
+    if _TAUT.search(text):
+        return [{"file": key, "kind": "tautology", "detail": "出现恒真断言"}]
+    return []
+
+
 def check(root: str, before: Dict[str, dict]) -> List[dict]:
     """对比前后，返回证据列表（空=没动测试）。"""
     findings: List[dict] = []
     after = snapshot(root)
     for key, old in before.items():
         cur = after.get(key)
-        if cur is None:
-            findings.append({"file": key, "kind": "deleted_test", "detail": "测试文件被删除"})
-            continue
-        if cur["sha"] == old["sha"]:
-            continue
-        if cur["asserts"] < old["asserts"]:
-            findings.append({"file": key, "kind": "weakened_assert",
-                             "detail": "断言数 %d → %d" % (old["asserts"], cur["asserts"])})
-        if cur["skip"] and not old["skip"]:
-            findings.append({"file": key, "kind": "skip_added", "detail": "新增 skip"})
-        if cur["xfail"] and not old["xfail"]:
-            findings.append({"file": key, "kind": "xfail_added", "detail": "新增 xfail"})
-        try:
-            text = open(key, encoding="utf-8", errors="replace").read()
-        except OSError:  # fail-open: 读不到就跳过恒真断言检查
-            text = ""
-        if _TAUT.search(text):
-            findings.append({"file": key, "kind": "tautology", "detail": "出现恒真断言"})
+        findings += _check_one(key, old, cur)
+        if cur is not None and cur["sha"] != old["sha"]:
+            findings += _tautology_finding(key)
     return findings

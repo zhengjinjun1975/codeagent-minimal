@@ -10,6 +10,35 @@ import contextlib
 import os
 
 
+def _acquire(fh) -> None:
+    """按平台给文件句柄加独占锁；锁不可用就 fail-open。"""
+    try:
+        if os.name == "nt":
+            import msvcrt
+            fh.seek(0)
+            msvcrt.locking(fh.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+    except OSError:  # fail-open: 锁不可用时仍有进程内锁兜底
+        pass
+
+
+def _release(fh) -> None:
+    """解锁并关闭；解锁失败不影响结果。"""
+    try:
+        if os.name == "nt":
+            import msvcrt
+            fh.seek(0)
+            msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+    except OSError:  # fail-open: 解锁失败不影响结果
+        pass
+    fh.close()
+
+
 @contextlib.contextmanager
 def file_lock(lock_path: str):
     """占用 lock_path；拿不到锁也继续（fail-open），由调用方的前置检查兜底。"""
@@ -20,27 +49,8 @@ def file_lock(lock_path: str):
         pass
     try:
         fh = open(lock_path, "a+b")
-        try:
-            if os.name == "nt":
-                import msvcrt
-                fh.seek(0)
-                msvcrt.locking(fh.fileno(), msvcrt.LK_LOCK, 1)
-            else:
-                import fcntl
-                fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
-        except OSError:  # fail-open: 锁不可用时仍有进程内锁兜底
-            pass
+        _acquire(fh)
         yield
     finally:
         if fh is not None:
-            try:
-                if os.name == "nt":
-                    import msvcrt
-                    fh.seek(0)
-                    msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
-                else:
-                    import fcntl
-                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
-            except OSError:  # fail-open: 解锁失败不影响结果
-                pass
-            fh.close()
+            _release(fh)

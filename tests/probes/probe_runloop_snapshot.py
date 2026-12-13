@@ -9,7 +9,6 @@ S4 无快照时 restore 不报错，返回 missing 列表
 import os
 import shutil
 import sys
-import tempfile
 from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))

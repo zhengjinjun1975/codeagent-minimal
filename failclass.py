@@ -42,21 +42,23 @@ _HINTS = {
 }
 
 
+# 顺序敏感：靠前的命中优先（语法错优先于导入错）。表驱动替代 if 链，行为一一对应。
+_HINT_RULES = [
+    (("syntaxerror", "indentationerror"), "syntax"),
+    (("modulenotfounderror", "no module named"), "import"),
+    (("assertionerror", "assert "), "assert_logic"),
+    (("failed to match", "找不到该 old"), "not_found"),
+    (("timeout", "超时"), "timeout"),
+    (("拒绝", "denied"), "denied"),
+]
+
+
 def hint(text: str) -> str:
     """按失败文本给一条具体动作建议（给模型看的，不是给人看的）。"""
     t = str(text or "").lower()
-    if "syntaxerror" in t or "indentationerror" in t:
-        return _HINTS["syntax"]
-    if "modulenotfounderror" in t or "no module named" in t:
-        return _HINTS["import"]
-    if "assertionerror" in t or "assert " in t:
-        return _HINTS["assert_logic"]
-    if "failed to match" in t or "找不到该 old" in t:
-        return _HINTS["not_found"]
-    if "timeout" in t or "超时" in t:
-        return _HINTS["timeout"]
-    if "拒绝" in t or "denied" in t:
-        return _HINTS["denied"]
+    for needles, key in _HINT_RULES:
+        if any(n in t for n in needles):
+            return _HINTS[key]
     return ""
 
 

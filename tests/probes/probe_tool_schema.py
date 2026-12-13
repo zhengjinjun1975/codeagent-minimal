@@ -25,18 +25,30 @@ def check(name, cond, detail=""):
         FAILS.append(name)
 
 
+def _generated(r, out):
+    return r.returncode == 0 and os.path.exists(out)
+
+
+def _bad_schemas(tools):
+    return [k for k, v in tools.items()
+            if v.get("type") != "object" or "properties" not in v or "required" not in v]
+
+
+def _span_ok(ev):
+    return bool(ev) and all({"seq", "ts", "kind"} <= set(e) for e in ev)
+
+
 def main():
     out = os.path.join(tempfile.mkdtemp(prefix="schema-"), "tool_schema.json")
     r = subprocess.run([sys.executable, os.path.join(ROOT, "tools", "export_tool_schema.py"),
                         "--out", out], capture_output=True, text=True, encoding="utf-8")
-    check("T1 生成成功", r.returncode == 0 and os.path.exists(out), r.stdout + r.stderr)
+    check("T1 生成成功", _generated(r, out), r.stdout + r.stderr)
 
     doc = json.load(open(out, encoding="utf-8")) if os.path.exists(out) else {}
     tools = doc.get("tools") or {}
     check("T1 覆盖 169 个能力", len(tools) == 169, len(tools))
 
-    bad = [k for k, v in tools.items()
-           if v.get("type") != "object" or "properties" not in v or "required" not in v]
+    bad = _bad_schemas(tools)
     check("T2 每个能力都是 object 且有 properties/required", not bad, bad[:3])
 
     import agent_runtime as ar
@@ -49,8 +61,7 @@ def main():
     import run_journal as RJ
     rid = RJ.new_run("probe")
     ev = RJ.timeline(rid)
-    ok = bool(ev) and all({"seq", "ts", "kind"} <= set(e) for e in ev)
-    check("T4 journal 事件含 seq/ts/kind", ok, ev[:1])
+    check("T4 journal 事件含 seq/ts/kind", _span_ok(ev), ev[:1])
 
     print("\n%s %d/%d" % ("OK" if not FAILS else "FAILED", 4 - len(FAILS), 4))
     return 1 if FAILS else 0

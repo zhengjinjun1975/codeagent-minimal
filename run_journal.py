@@ -53,36 +53,46 @@ def _redact(obj):
     return obj
 
 
+def _lock_fh(fh) -> None:
+    """跨平台加独占锁；拿不到锁也继续，靠 seq 去重兜底。"""
+    try:
+        if os.name == "nt":
+            import msvcrt
+            fh.seek(0)
+            msvcrt.locking(fh.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+    except OSError:
+        pass  # fail-open: 跨进程锁不可用时仍有进程内锁
+
+
+def _unlock_fh(fh) -> None:
+    """解锁并关闭；解锁失败不影响写入结果。"""
+    try:
+        if os.name == "nt":
+            import msvcrt
+            fh.seek(0)
+            msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+    except OSError:
+        pass  # fail-open: 解锁失败不影响写入结果
+    fh.close()
+
+
 @contextlib.contextmanager
 def _file_lock(lock_path: str):
     """跨进程互斥（Windows 用 msvcrt，类 Unix 用 fcntl）。拿不到锁也要继续，靠 seq 去重兜底。"""
     fh = None
     try:
         fh = open(lock_path, "a+b")
-        try:
-            if os.name == "nt":
-                import msvcrt
-                fh.seek(0)
-                msvcrt.locking(fh.fileno(), msvcrt.LK_LOCK, 1)
-            else:
-                import fcntl
-                fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
-        except OSError:
-            pass  # fail-open: 跨进程锁不可用时仍有进程内锁
+        _lock_fh(fh)
         yield
     finally:
         if fh is not None:
-            try:
-                if os.name == "nt":
-                    import msvcrt
-                    fh.seek(0)
-                    msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
-                else:
-                    import fcntl
-                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
-            except OSError:
-                pass  # fail-open: 解锁失败不影响写入结果
-            fh.close()
+            _unlock_fh(fh)
 
 
 def append(run_id: str, kind: str, root: str = None, **fields) -> bool:
@@ -115,22 +125,24 @@ def _next_seq(path: str) -> int:
         return 1
 
 
+def _parse_line(line: str):
+    """单行 JSON 解析；空行/坏行返回 None，不让整条时间线读不出来。"""
+    line = line.strip()
+    if not line:
+        return None
+    try:
+        return json.loads(line)
+    except ValueError:  # fail-open: 单行 JSON 坏掉就跳过
+        return None
+
+
 def timeline(run_id: str, root: str = None) -> list:
     path = os.path.join(_dir(run_id, root), "journal.jsonl")
-    out = []
     try:
         with open(path, encoding="utf-8") as fh:
-            for line in fh:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    out.append(json.loads(line))
-                except ValueError:  # fail-open: 单行 JSON 坏掉就跳过，不让整条时间线读不出来
-                    continue
+            return [e for e in (_parse_line(line) for line in fh) if e is not None]
     except OSError:  # fail-open: journal 不存在/不可读时返回空时间线
         return []
-    return out
 
 
 def resume_state(run_id: str, root: str = None) -> dict:

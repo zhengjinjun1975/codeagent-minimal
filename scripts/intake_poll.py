@@ -212,15 +212,69 @@ def result_block(res, chain):
     return "\n".join(lines)
 
 
-def main():
+def _parse_args():
     ap = argparse.ArgumentParser(description="CodeAgent 接单线（领单→能力链/选链→执行→回写）")
     ap.add_argument("--queue", default=QUEUE)
     ap.add_argument("--max", type=int, default=1)
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--fake-model", default=None, choices=[None, "smoke", "none"])
     ap.add_argument("--blocked-report", action="store_true", help="只读：列出阻塞/待人工的单与尝试次数")
-    a = ap.parse_args()
+    return ap.parse_args()
 
+
+def _blocked_report(tasks):
+    """只读视图：阻塞/待人工的单，按 Result 段数（尝试次数）降序。"""
+    rows = []
+    for t, b in tasks:
+        st = status_of(b)
+        if st.startswith("阻塞") or st.startswith("待人工"):
+            m = re.search(r"- 失败信息：(.+)", b)
+            rows.append((t, st, b.count("### Result"), (m.group(1) if m else "")[:80]))
+    print("阻塞/待人工 %d 单（按尝试次数降序）" % len(rows))
+    for t, st, n, err in sorted(rows, key=lambda r: (-r[2], r[0])):
+        tag = "待人工" if st.startswith("待人工") else "阻塞"
+        print("  %-44s %-4s %d 次  %s" % (t, tag, n, err))
+
+
+def _status_after(res, blk):
+    """失败连续两次升待人工；否则按 ok 记已完成/阻塞。"""
+    if res.get("ok"):
+        return "已完成 %s" % stamp()
+    attempts = blk.count("### Result") + 1
+    if attempts >= 2:
+        # 同一单第二次失败就不再重复记「阻塞」，直接标待人工并指出 trace。
+        return "待人工 %s（连续 %d 次阻塞，见 Result）" % (stamp(), attempts)
+    return "阻塞 %s（见 Result）" % stamp()
+
+
+def _write_queue(a, text):
+    io.open(a.queue, "w", encoding="utf-8", newline="\n").write(text)
+
+
+def _process_one(tid, blk, text, a):
+    """领一单的完整循环体：先落进行中 → 执行 → 回写。返回 (新文本, 是否失败)。"""
+    task = field_of(blk, "Task") or blk.split("\n")[0]
+    steps = chain_of(blk)
+    chain = {"name": "显式能力链", "src": "任务块声明", "score": "-"} if steps else pick_chain(task)
+    print("\n== 领单 %s\n   方式: %s" % (tid, chain.get("src")))
+    claimed = claim(blk)
+    text = text.replace(blk, claimed, 1)
+    _write_queue(a, text)   # 先落"进行中"再执行：崩了也不会无限重领
+    if steps:
+        res = run_chain(steps, task, a.fake_model)
+    else:
+        res = run_runloop(task, field_of(blk, "目标文件"),
+                          field_of(blk, "DoD 校验命令"), a.fake_model)
+    st = _status_after(res, blk)
+    done = re.sub(r"(?m)^Status:.*$", "Status: %s" % st, claimed, count=1) + result_block(res, chain)
+    text = text.replace(claimed, done, 1)
+    _write_queue(a, text)
+    print("   写回：%s" % st)
+    return text, not res.get("ok")
+
+
+def main():
+    a = _parse_args()
     if not os.path.isfile(a.queue):
         print("队列不存在：%s" % a.queue)
         return 0
@@ -231,17 +285,7 @@ def main():
     text = io.open(a.queue, encoding="utf-8").read()
     tasks = split_tasks(text)
     if a.blocked_report:
-        # 阻塞台账：队列里积了一批「阻塞（见 Result）」，没有视图就只能一条条翻。
-        rows = []
-        for t, b in tasks:
-            st = status_of(b)
-            if st.startswith("阻塞") or st.startswith("待人工"):
-                m = re.search(r"- 失败信息：(.+)", b)
-                rows.append((t, st, b.count("### Result"), (m.group(1) if m else "")[:80]))
-        print("阻塞/待人工 %d 单（按尝试次数降序）" % len(rows))
-        for t, st, n, err in sorted(rows, key=lambda r: (-r[2], r[0])):
-            tag = "待人工" if st.startswith("待人工") else "阻塞"
-            print("  %-44s %-4s %d 次  %s" % (t, tag, n, err))
+        _blocked_report(tasks)
         return 0
     todo = [(t, b) for t, b in tasks if status_of(b).startswith("待办")]
     print("队列 %d 块，其中待办 %d 块" % (len(tasks), len(todo)))
@@ -250,7 +294,8 @@ def main():
     picked = todo[:max(1, a.max)]
     for t, b in picked:
         c = chain_of(b)
-        print("  将领：%s（%s）" % (t, "显式能力链 %d 步" % len(c) if c else "按规则选链"))
+        label = ("显式能力链 %d 步" % len(c)) if c else "按规则选链"
+        print("  将领：%s（%s）" % (t, label))
     if a.dry_run:
         print("（dry-run，不动）")
         return 0
@@ -259,30 +304,8 @@ def main():
     rc = 0
     try:
         for tid, blk in picked:
-            task = field_of(blk, "Task") or blk.split("\n")[0]
-            steps = chain_of(blk)
-            chain = {"name": "显式能力链", "src": "任务块声明", "score": "-"} if steps else pick_chain(task)
-            print("\n== 领单 %s\n   方式: %s" % (tid, chain.get("src")))
-            claimed = claim(blk)
-            text = text.replace(blk, claimed, 1)
-            io.open(a.queue, "w", encoding="utf-8", newline="\n").write(text)   # 先落"进行中"
-            if steps:
-                res = run_chain(steps, task, a.fake_model)
-            else:
-                res = run_runloop(task, field_of(blk, "目标文件"),
-                                  field_of(blk, "DoD 校验命令"), a.fake_model)
-            st = "已完成 %s" % stamp() if res.get("ok") else "阻塞 %s（见 Result）" % stamp()
-            if not res.get("ok"):
-                # 连续阻塞升级：同一单第二次失败就不再重复记「阻塞」，
-                # 直接标待人工并把 trace 指出来，免得队列里一堆「阻塞（见 Result）」没人翻。
-                attempts = blk.count("### Result") + 1
-                if attempts >= 2:
-                    st = "待人工 %s（连续 %d 次阻塞，见 Result）" % (stamp(), attempts)
-            done = re.sub(r"(?m)^Status:.*$", "Status: %s" % st, claimed, count=1) + result_block(res, chain)
-            text = text.replace(claimed, done, 1)
-            io.open(a.queue, "w", encoding="utf-8", newline="\n").write(text)
-            print("   写回：%s" % st)
-            if not res.get("ok"):
+            text, failed = _process_one(tid, blk, text, a)
+            if failed:
                 rc = 1
     finally:
         try:

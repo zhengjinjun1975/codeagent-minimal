@@ -60,28 +60,42 @@ def _levels(root, max_up=32):
     return out or [top]
 
 
+def _rule_part(d: str):
+    """单目录的规则片段；没有可用规则返回空串。"""
+    ovr = os.path.join(d, "AGENTS.override.md")
+    base = os.path.join(d, "AGENTS.md")
+    chosen = ovr if os.path.isfile(ovr) else (base if os.path.isfile(base) else None)
+    if not chosen:
+        return ""
+    raw = _read(chosen)
+    if raw is None:
+        return ""
+    body = _extract(raw)
+    if not body:
+        return ""
+    part = "# 项目规则（%s）\n%s" % (os.path.abspath(chosen), body)
+    if len(part) > MAX_CHARS_PER_FILE:
+        part = part[:MAX_CHARS_PER_FILE] + TRUNC_MARK
+    return part
+
+
+def _has_conflict(d: str, base: str) -> bool:
+    """CLAUDE.md 与 AGENTS.md 同在且内容不同 → 记一处冲突（软链不算）。"""
+    claude = os.path.join(d, "CLAUDE.md")
+    if not (os.path.isfile(claude) and not os.path.islink(claude) and os.path.isfile(base)):
+        return False
+    c, b = _read(claude), _read(base)
+    return c is not None and b is not None and c != b
+
+
 def _collect(root):
     parts = []
     conflict = False
     for d in reversed(_levels(root)):  # 由远及近
-        ovr = os.path.join(d, "AGENTS.override.md")
-        base = os.path.join(d, "AGENTS.md")
-        chosen = ovr if os.path.isfile(ovr) else (base if os.path.isfile(base) else None)
-        if chosen:
-            raw = _read(chosen)
-            if raw is not None:
-                body = _extract(raw)
-                if body:
-                    part = "# 项目规则（%s）\n%s" % (os.path.abspath(chosen), body)
-                    if len(part) > MAX_CHARS_PER_FILE:
-                        part = part[:MAX_CHARS_PER_FILE] + TRUNC_MARK
-                    parts.append(part)
-        claude = os.path.join(d, "CLAUDE.md")
-        if os.path.isfile(claude) and not os.path.islink(claude) and os.path.isfile(base):
-            c = _read(claude)
-            b = _read(base)
-            if c is not None and b is not None and c != b:
-                conflict = True
+        part = _rule_part(d)
+        if part:
+            parts.append(part)
+        conflict = conflict or _has_conflict(d, os.path.join(d, "AGENTS.md"))
     if not parts:
         return _NO_FILE
     text = _HEADER + "\n\n" + "\n\n".join(parts)

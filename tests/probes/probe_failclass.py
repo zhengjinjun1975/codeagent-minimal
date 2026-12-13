@@ -6,7 +6,6 @@
   F2 未知原因落到 unknown（不瞎猜）
   F3 run_loop 失败结果带 failure_class
 """
-import json
 import os
 import sys
 import tempfile

@@ -15,7 +15,7 @@ import re
 import shlex
 import subprocess
 import sys
-from typing import List, Optional
+from typing import List
 
 MUTATORS = [
     ("eq_to_ne", lambda s: s.replace(" == ", " != ", 1)),

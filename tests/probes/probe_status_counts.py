@@ -10,7 +10,6 @@
   C3 capabilities 里每个键都能路由到原子（无悬空能力）
   C4 已废弃的 lab/events.py 不再存在（死代码已归档）
 """
-import importlib.util
 import os
 import sys
 

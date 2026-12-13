@@ -53,6 +53,41 @@ def detect_conflicts(tasks: List[dict]) -> List[dict]:
     return conflicts
 
 
+def _recommend_parallel(max_parallel: int) -> int:
+    """没显式给并发度时问机器画像；摸不到就 fail-open 退到 2。"""
+    if max_parallel:
+        return max_parallel
+    try:
+        import machine_profile as _mp
+        return _mp.recommend_parallel()
+    except Exception:  # fail-open: 摸不到机器就退到 2
+        return 2
+
+
+def _run_one(j: dict, wt: dict, worker: Callable[[dict, str], dict]) -> dict:
+    """单任务执行 + worker 异常兜底；结果补齐 task/branch 身份字段。"""
+    try:
+        r = worker(j, wt["path"]) or {}
+    except Exception as exc:
+        r = {"ok": False, "reason": "worker 异常：%s" % exc}
+    r = dict(r)
+    r["task"] = j.get("name")
+    r["branch"] = wt["branch"]
+    return r
+
+
+def _make_trees(repo: str, jobs: List[dict]):
+    """为每个任务建 worktree；返回 (trees, error)。任一失败即整体返回。"""
+    trees: Dict[str, dict] = {}
+    for j in jobs:
+        name = str(j.get("name") or "job")
+        wt = worktree_add(repo, name)
+        if not wt.get("ok"):
+            return trees, "worktree 创建失败：%s" % wt.get("error")
+        trees[name] = wt
+    return trees, None
+
+
 def run_worktree_jobs(repo: str, jobs: List[dict], worker: Callable[[dict, str], dict],
                       max_parallel: int = 0, cleanup: bool = True) -> dict:
     """多任务并行：每个任务一个 worktree，文件隔离由 git 保证。
@@ -64,38 +99,13 @@ def run_worktree_jobs(repo: str, jobs: List[dict], worker: Callable[[dict, str],
     if conflicts:
         return {"ok": False, "reason": "任务文件有交集，不能并行", "conflicts": conflicts,
                 "results": []}
-    if not max_parallel:
-        try:
-            import machine_profile as _mp
-            max_parallel = _mp.recommend_parallel()
-        except Exception:  # fail-open: 摸不到机器就退到 2
-            max_parallel = 2
+    trees, err = _make_trees(repo, jobs)
+    if err:
+        return {"ok": False, "reason": err, "results": []}
 
-    trees: Dict[str, dict] = {}
-    for j in jobs:
-        name = str(j.get("name") or "job")
-        wt = worktree_add(repo, name)
-        if not wt.get("ok"):
-            return {"ok": False, "reason": "worktree 创建失败：%s" % wt.get("error"),
-                    "results": []}
-        trees[name] = wt
-
-    results: List[dict] = []
-
-    def _one(j: dict) -> dict:
-        wt = trees[str(j.get("name"))]
-        try:
-            r = worker(j, wt["path"]) or {}
-        except Exception as exc:
-            r = {"ok": False, "reason": "worker 异常：%s" % exc}
-        r = dict(r)
-        r["task"] = j.get("name")
-        r["branch"] = wt["branch"]
-        return r
-
-    with ThreadPoolExecutor(max_workers=max(1, int(max_parallel))) as pool:
-        for r in pool.map(_one, jobs):
-            results.append(r)
+    n = max(1, int(_recommend_parallel(max_parallel)))
+    with ThreadPoolExecutor(max_workers=n) as pool:
+        results = list(pool.map(lambda j: _run_one(j, trees[str(j.get("name"))], worker), jobs))
 
     if cleanup:
         for wt in trees.values():

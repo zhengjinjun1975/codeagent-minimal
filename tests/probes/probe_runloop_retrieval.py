@@ -26,6 +26,34 @@ def check(name, cond, detail=""):
         FAILS.append(name)
 
 
+def _matches(r):
+    hits = r.get("matches") if isinstance(r, dict) else None
+    return bool(hits) and any("b.py" in str(h.get("path")) for h in hits)
+
+
+def _bounded(r):
+    return isinstance(r, dict) and "truncated" in r
+
+
+def _two_files(r):
+    files = r.get("files") if isinstance(r, dict) else None
+    return bool(files) and len(files) == 2
+
+
+def _symbols(r):
+    syms = r.get("symbols") if isinstance(r, dict) else None
+    names = [s.get("name") for s in (syms or [])]
+    return syms, "alpha" in names and "Beta" in names
+
+
+def _no_bodies(syms):
+    return bool(syms) and all("bodies" not in s for s in syms)
+
+
+def _denied(r):
+    return isinstance(r, dict) and (r.get("status") == "error" or r.get("denied"))
+
+
 def main():
     base = tempfile.mkdtemp(prefix="retr-")
     os.makedirs(os.path.join(base, "pkg"))
@@ -35,22 +63,19 @@ def main():
         fh.write("def delta():\n    return 'needle-42'\n")
 
     r1 = tools.grep_tree("needle-42", base)
-    hits = r1.get("matches") if isinstance(r1, dict) else None
-    check("R1 grep_tree 目录级命中", bool(hits) and any("b.py" in str(h.get("path")) for h in hits), r1)
-    check("R1 grep_tree 有上限字段", isinstance(r1, dict) and "truncated" in r1, list(r1 or {})[:6])
+    check("R1 grep_tree 目录级命中", _matches(r1), r1)
+    check("R1 grep_tree 有上限字段", _bounded(r1), list(r1 or {})[:6])
 
     r2 = tools.find_files("*.py", base)
-    files = r2.get("files") if isinstance(r2, dict) else None
-    check("R2 find_files 找到两个文件", bool(files) and len(files) == 2, r2)
+    check("R2 find_files 找到两个文件", _two_files(r2), r2)
 
     r3 = tools.outline(os.path.join(base, "a.py"))
-    syms = r3.get("symbols") if isinstance(r3, dict) else None
-    names = [s.get("name") for s in (syms or [])]
-    check("R3 outline 给出符号与行号", "alpha" in names and "Beta" in names, syms)
-    check("R3 outline 不含正文", bool(syms) and all("bodies" not in s for s in syms), syms)
+    syms, ok3 = _symbols(r3)
+    check("R3 outline 给出符号与行号", ok3, syms)
+    check("R3 outline 不含正文", _no_bodies(syms), syms)
 
     r4 = tools.grep_tree("needle-42", os.path.join(base, "..", "..", "..", "Windows"))
-    check("R4 越界目录被拒", isinstance(r4, dict) and (r4.get("status") == "error" or r4.get("denied")), r4)
+    check("R4 越界目录被拒", _denied(r4), r4)
 
     print("\n%s %d/%d" % ("OK" if not FAILS else "FAILED", 6 - len(FAILS), 6))
     return 1 if FAILS else 0

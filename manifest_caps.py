@@ -93,6 +93,26 @@ def _find_repo_root(atom_dir: str, hops: int = 6) -> str:
     return os.path.dirname(os.path.abspath(atom_dir))
 
 
+_SHELL_MODULES = {"atomic_base.py"}
+
+
+def _resolve_import(path: str, name: str, repo_root: str):
+    """把 import 名解析成仓库内的模块文件；找不到返回 None。"""
+    tgt = os.path.join(repo_root, name + ".py")
+    if not os.path.isfile(tgt):
+        tgt = os.path.join(repo_root, name, "__init__.py")
+    return tgt if os.path.isfile(tgt) else None
+
+
+def _imports_of(path: str):
+    """读一个文件里 strip 后的 import 名；读不到 fail-open 返回空。"""
+    try:
+        with open(path, encoding="utf-8", errors="ignore") as f:
+            return sorted(_import_names(strip_comments_and_strings(f.read())))
+    except Exception:  # fail-open: _atom_sources 里出错就跳过该条继续扫
+        return ()
+
+
 def _atom_sources(atom_dir: str, repo_root: str = None, max_depth: int = 3, limit: int = 400):
     """原子目录下的 .py **+ 它 import 到的仓库根模块**（闭包，最多 3 跳）。
 
@@ -103,34 +123,25 @@ def _atom_sources(atom_dir: str, repo_root: str = None, max_depth: int = 3, limi
     事（如跨进程文件锁 open(".lock", "a+b")）**不算某个原子的能力面**，否则 39 个
     原子会集体被迫声明 write，声明彻底失去分辨力。铁律见 atomic_base.py 文档头。
     """
-    shell = {"atomic_base.py"}
     repo_root = repo_root or _find_repo_root(atom_dir)
-    out, seen, work = [], set(), []
-    for p in _py_files(atom_dir):
-        work.append((p, 0))
+    out, seen, work = [], set(), [(p, 0) for p in _py_files(atom_dir)]
     while work and len(out) < limit:
         path, depth = work.pop(0)
         rp = os.path.realpath(path)
-        if rp in seen:
+        if rp in seen or os.path.basename(path) in _SHELL_MODULES:
             continue
         seen.add(rp)
-        if os.path.basename(path) in shell:
-            continue
         out.append(path)
-        if depth >= max_depth:
-            continue
-        try:
-            with open(path, encoding="utf-8", errors="ignore") as f:
-                src = strip_comments_and_strings(f.read())
-        except Exception:  # fail-open: _atom_sources 里出错就跳过该条继续扫
-            continue
-        for name in sorted(_import_names(src)):
-            tgt = os.path.join(repo_root, name + ".py")
-            if not os.path.isfile(tgt):
-                tgt = os.path.join(repo_root, name, "__init__.py")
-            if os.path.isfile(tgt):
-                work.append((tgt, depth + 1))
+        work.extend(_next_hops(path, depth, repo_root, max_depth))
     return sorted(out)
+
+
+def _next_hops(path: str, depth: int, repo_root: str, max_depth: int):
+    """当前文件的下一跳闭包；到深度上限就返回空。"""
+    if depth >= max_depth:
+        return ()
+    hops = (_resolve_import(path, name, repo_root) for name in _imports_of(path))
+    return [(tgt, depth + 1) for tgt in hops if tgt]
 
 
 def _py_files(root_dir: str):
